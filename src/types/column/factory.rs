@@ -125,6 +125,37 @@ impl dyn ColumnData {
         }))
     }
 
+    /// Reads the state prefixes of a column's `LowCardinality` parts. In the Native format the
+    /// server writes them once per column, before any of the column's data (ClickHouse's
+    /// `serializeBinaryBulkStatePrefix`), so the prefix of a `LowCardinality` inside an
+    /// `Array`, `Map` or `Tuple` comes before the offsets of the array. It writes them only for a
+    /// block that has rows.
+    pub(crate) fn read_state_prefixes<T: ReadEx>(reader: &mut T, type_name: &str) -> Result<()> {
+        if let Some(inner_type) = parse_low_cardinality(type_name) {
+            super::low_cardinality::read_prefix(reader)?;
+            return <dyn ColumnData>::read_state_prefixes(reader, inner_type);
+        }
+        if let Some(inner_type) = parse_nullable_type(type_name) {
+            return <dyn ColumnData>::read_state_prefixes(reader, inner_type);
+        }
+        if let Some(inner_type) = parse_array_type(type_name) {
+            return <dyn ColumnData>::read_state_prefixes(reader, inner_type);
+        }
+        if let Some((key_type, value_type)) = parse_map_type(type_name) {
+            <dyn ColumnData>::read_state_prefixes(reader, key_type)?;
+            return <dyn ColumnData>::read_state_prefixes(reader, value_type);
+        }
+        if let Some((_, inner_type)) = parse_simple_agg_fun(type_name) {
+            return <dyn ColumnData>::read_state_prefixes(reader, inner_type);
+        }
+        if let Some(inner_types) = parse_tuple_type(type_name) {
+            for inner_type in inner_types {
+                <dyn ColumnData>::read_state_prefixes(reader, inner_type)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_type<W: ColumnWrapper>(
         sql_type: SqlType,
         timezone: Tz,
@@ -272,7 +303,7 @@ fn parse_fixed_string(source: &str) -> Option<usize> {
     }
 }
 
-fn parse_nullable_type(source: &str) -> Option<&str> {
+pub(crate) fn parse_nullable_type(source: &str) -> Option<&str> {
     if !source.starts_with("Nullable") {
         return None;
     }
@@ -286,7 +317,7 @@ fn parse_nullable_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_array_type(source: &str) -> Option<&str> {
+pub(crate) fn parse_array_type(source: &str) -> Option<&str> {
     if !source.starts_with("Array") {
         return None;
     }
@@ -295,7 +326,7 @@ fn parse_array_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_map_type(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     if !source.starts_with("Map") {
         return None;
     }
@@ -309,7 +340,7 @@ fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
+pub(crate) fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     if !source.starts_with("SimpleAggregateFunction(") || !source.ends_with(')') {
         return None;
     }
@@ -535,7 +566,7 @@ fn parse_date_time64(source: &str) -> Option<(u32, Option<String>)> {
     }
 }
 
-fn parse_low_cardinality(source: &str) -> Option<&str> {
+pub(crate) fn parse_low_cardinality(source: &str) -> Option<&str> {
     if !source.starts_with("LowCardinality") {
         return None;
     }
@@ -561,7 +592,7 @@ fn parse_low_cardinality(source: &str) -> Option<&str> {
 /// Parse a Tuple type string like "Tuple(UInt8, String, Nullable(Int32))"
 /// Also handles named tuples like "Tuple(a UInt8, b String)" by stripping names.
 /// Returns a vector of the inner type name strings.
-fn parse_tuple_type(source: &str) -> Option<Vec<&str>> {
+pub(crate) fn parse_tuple_type(source: &str) -> Option<Vec<&str>> {
     let trimmed = source.trim();
     if !trimmed.starts_with("Tuple(") || !trimmed.ends_with(')') {
         return None;
