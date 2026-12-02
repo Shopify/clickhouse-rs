@@ -394,7 +394,13 @@ mod test {
 
     use chrono_tz::Tz;
 
-    use crate::types::{column::Column, Simple, SqlType, ValueRef};
+    use super::{
+        HAS_ADDITIONAL_KEYS_BIT, LOW_CARDINALITY_VERSION, NEED_UPDATE_DICTIONARY_BIT, TUINT8,
+    };
+    use crate::{
+        binary::Encoder,
+        types::{column::Column, Simple, SqlType, ValueRef},
+    };
 
     /// One column of a Native block, from its name on, as ClickHouse 26.3 writes it.
     fn read_column(bytes: &[u8], rows: usize) -> Column<Simple> {
@@ -402,6 +408,16 @@ mod test {
         let column = Column::<Simple>::read(&mut cursor, rows, Tz::UTC).unwrap();
         assert_eq!(cursor.position() as usize, bytes.len(), "reads the whole column");
         column
+    }
+
+    fn write_lc_string_data(enc: &mut Encoder, dict: &[&str], keys: &[u8]) {
+        enc.write(TUINT8 | HAS_ADDITIONAL_KEYS_BIT | NEED_UPDATE_DICTIONARY_BIT);
+        enc.write(dict.len() as u64);
+        for entry in dict {
+            enc.string(entry);
+        }
+        enc.write(keys.len() as u64);
+        enc.write_bytes(keys);
     }
 
     fn text(value: ValueRef) -> String {
@@ -414,6 +430,18 @@ mod test {
             ValueRef::Array(_, values) => {
                 let items: Vec<String> = values.iter().cloned().map(text).collect();
                 format!("[{}]", items.join(","))
+            }
+            ValueRef::Tuple(values) => {
+                let items: Vec<String> = values.iter().cloned().map(text).collect();
+                format!("({})", items.join(","))
+            }
+            ValueRef::Map(_, _, entries) => {
+                let mut pairs: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", text(k.clone()), text(v.clone())))
+                    .collect();
+                pairs.sort();
+                format!("{{{}}}", pairs.join(","))
             }
             other => panic!("unexpected value {other:?}"),
         }
@@ -490,5 +518,101 @@ mod test {
     fn test_a_key_outside_the_dictionary_is_an_error() {
         let mut cursor = Cursor::new(KEY_OUTSIDE);
         assert!(Column::<Simple>::read(&mut cursor, 3, Tz::UTC).is_err());
+    }
+
+    // Native wire layout per SerializationMap (Array(Tuple(K, V))): key state prefix, then value
+    // state prefix, before the map offsets and key/value dictionaries.
+    #[test]
+    fn test_map_of_low_cardinality_reads_both_prefixes_before_offsets() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Map(LowCardinality(String), LowCardinality(String))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        enc.write(LOW_CARDINALITY_VERSION);
+        // 3 rows: {k:0}, {}, {k:2}
+        enc.write(1_u64);
+        enc.write(1_u64);
+        enc.write(2_u64);
+        write_lc_string_data(&mut enc, &["", "k"], &[1, 1]);
+        write_lc_string_data(&mut enc, &["", "0", "2"], &[1, 2]);
+
+        let column = read_column(&enc.get_buffer(), 3);
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["{k:0}", "{}", "{k:2}"]);
+
+        // All-empty maps still carry both state prefixes before the zero offsets.
+        let mut empty = Encoder::new();
+        empty.string("c");
+        empty.string("Map(LowCardinality(String), LowCardinality(String))");
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(0_u64);
+        empty.write(0_u64);
+
+        let column = read_column(&empty.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["{}", "{}"]);
+    }
+
+    // Native wire layout per SerializationTuple: all element state prefixes precede all element
+    // data.
+    #[test]
+    fn test_tuple_of_low_cardinality_reads_all_prefixes_before_data() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Tuple(LowCardinality(String), LowCardinality(String))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        enc.write(LOW_CARDINALITY_VERSION);
+        write_lc_string_data(&mut enc, &["", "a", "b"], &[1, 2]);
+        write_lc_string_data(&mut enc, &["", "x", "y"], &[1, 2]);
+
+        let column = read_column(&enc.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["(a,x)", "(b,y)"]);
+    }
+
+    // Native wire layout for Array(LowCardinality(Nullable(String))): state prefix before array
+    // offsets, plain String dictionary with no null map, and key 0 marked NULL.
+    #[test]
+    fn test_array_of_low_cardinality_nullable() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Array(LowCardinality(Nullable(String)))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        // 3 rows: [NULL, "0"], [], ["", "2"]
+        enc.write(2_u64);
+        enc.write(2_u64);
+        enc.write(4_u64);
+        write_lc_string_data(&mut enc, &["", "", "0", "2"], &[0, 2, 1, 3]);
+
+        let column = read_column(&enc.get_buffer(), 3);
+        assert_eq!(
+            column.data.sql_type(),
+            SqlType::Array(
+                SqlType::LowCardinality(SqlType::Nullable(SqlType::String.into()).into()).into()
+            )
+        );
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[NULL,0]", "[]", "[,2]"]);
+        // Verify key 1 ("") decoded as non-null empty string rather than NULL.
+        match column.data.at(2) {
+            ValueRef::Array(_, items) => assert_eq!(
+                items[0],
+                ValueRef::Nullable(either::Either::Right(Box::new(ValueRef::String(b""))))
+            ),
+            other => panic!("expected Array, got {other:?}"),
+        }
+
+        // All-empty arrays: state prefix + zero offsets, no dictionary.
+        let mut empty = Encoder::new();
+        empty.string("c");
+        empty.string("Array(LowCardinality(Nullable(String)))");
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(0_u64);
+        empty.write(0_u64);
+
+        let column = read_column(&empty.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[]", "[]"]);
     }
 }
