@@ -7,6 +7,8 @@ use crate::{
     types::{
         column::{
             column_data::{ArcColumnData, BoxColumnData, LowCardinalityAccessor},
+            factory::parse_nullable_type,
+            nullable::NullableColumnData,
             ArcColumnWrapper, ColumnData, VectorColumnData,
         },
         SqlType, Value, ValueRef,
@@ -217,6 +219,8 @@ impl LowCardinalityColumnData {
     }
 }
 
+/// Reads the column's data. Its state prefix comes earlier, before the data of every column of
+/// the block (`ColumnData::read_state_prefixes`), and a column with no rows has no data.
 fn read_inner<R: ReadEx>(
     reader: &mut R,
     inner_type: &str,
@@ -224,13 +228,11 @@ fn read_inner<R: ReadEx>(
     tz: Tz,
 ) -> Result<(ArcColumnData, LowCardinalityIndex)> {
     if size == 0 {
-        let inner =
-            <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, inner_type, size, tz)?;
+        let inner = load_dictionary(reader, inner_type, size, tz)?;
         let keys = LowCardinalityIndex::load(reader, size, IndexType::UInt8)?;
         return Ok((inner, keys));
     }
 
-    read_prefix(reader)?;
     let flags: u64 = reader.read_scalar()?;
     let index_type = IndexType::from_flags(flags)?;
 
@@ -247,21 +249,46 @@ fn read_inner<R: ReadEx>(
     }
 
     let new_index_column: u64 = reader.read_scalar()?;
-    let inner = <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(
-        reader,
-        inner_type,
-        new_index_column as usize,
-        tz,
-    )?;
+    let inner = load_dictionary(reader, inner_type, new_index_column as usize, tz)?;
 
     let keys_rows: u64 = reader.read_scalar()?;
     let keys = LowCardinalityIndex::load(reader, keys_rows as usize, index_type)?;
-    assert_eq!(flags, keys.get_flags());
+    if flags != keys.get_flags() {
+        return Err(Error::Driver(DriverError::Deserialize(Cow::from(
+            "Unexpected low cardinality serialization flags.",
+        ))));
+    }
+    if (0..keys.len()).any(|row| keys.get_by_index(row) >= inner.len()) {
+        return Err(Error::Driver(DriverError::Deserialize(Cow::from(
+            "Low cardinality key is out of the dictionary.",
+        ))));
+    }
 
     Ok((inner, keys))
 }
 
-fn read_prefix<R: ReadEx>(reader: &mut R) -> Result<()> {
+/// Reads the dictionary of a `LowCardinality(T)` column. The dictionary of a
+/// `LowCardinality(Nullable(T))` column is written as plain `T` with no null map, and its key 0
+/// stands for NULL (ClickHouse's `SerializationLowCardinality`), so it is read as `T` and key 0
+/// is marked null.
+fn load_dictionary<R: ReadEx>(
+    reader: &mut R,
+    inner_type: &str,
+    size: usize,
+    tz: Tz,
+) -> Result<ArcColumnData> {
+    let Some(nested_type) = parse_nullable_type(inner_type) else {
+        return <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, inner_type, size, tz);
+    };
+    let inner = <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, nested_type, size, tz)?;
+    let mut nulls = vec![0; size];
+    if let Some(null_key) = nulls.first_mut() {
+        *null_key = 1;
+    }
+    Ok(Arc::new(NullableColumnData { inner, nulls }))
+}
+
+pub(crate) fn read_prefix<R: ReadEx>(reader: &mut R) -> Result<()> {
     let version: u64 = reader.read_scalar()?;
     if version != LOW_CARDINALITY_VERSION {
         return Err(Error::Driver(DriverError::Deserialize(Cow::from(
@@ -358,5 +385,234 @@ impl ColumnData for LowCardinalityColumnData {
             data_ref.accessor = mem::transmute(accessor);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::Cursor;
+
+    use chrono_tz::Tz;
+
+    use super::{
+        HAS_ADDITIONAL_KEYS_BIT, LOW_CARDINALITY_VERSION, NEED_UPDATE_DICTIONARY_BIT, TUINT8,
+    };
+    use crate::{
+        binary::Encoder,
+        types::{column::Column, Simple, SqlType, ValueRef},
+    };
+
+    /// One column of a Native block, from its name on, as ClickHouse 26.3 writes it.
+    fn read_column(bytes: &[u8], rows: usize) -> Column<Simple> {
+        let mut cursor = Cursor::new(bytes);
+        let column = Column::<Simple>::read(&mut cursor, rows, Tz::UTC).unwrap();
+        assert_eq!(cursor.position() as usize, bytes.len(), "reads the whole column");
+        column
+    }
+
+    fn write_lc_string_data(enc: &mut Encoder, dict: &[&str], keys: &[u8]) {
+        enc.write(TUINT8 | HAS_ADDITIONAL_KEYS_BIT | NEED_UPDATE_DICTIONARY_BIT);
+        enc.write(dict.len() as u64);
+        for entry in dict {
+            enc.string(entry);
+        }
+        enc.write(keys.len() as u64);
+        enc.write_bytes(keys);
+    }
+
+    fn text(value: ValueRef) -> String {
+        match value {
+            ValueRef::String(bytes) => String::from_utf8(bytes.to_vec()).unwrap(),
+            ValueRef::Nullable(either) => match either {
+                either::Either::Left(_) => "NULL".to_string(),
+                either::Either::Right(inner) => text(*inner),
+            },
+            ValueRef::Array(_, values) => {
+                let items: Vec<String> = values.iter().cloned().map(text).collect();
+                format!("[{}]", items.join(","))
+            }
+            ValueRef::Tuple(values) => {
+                let items: Vec<String> = values.iter().cloned().map(text).collect();
+                format!("({})", items.join(","))
+            }
+            ValueRef::Map(_, _, entries) => {
+                let mut pairs: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", text(k.clone()), text(v.clone())))
+                    .collect();
+                pairs.sort();
+                format!("{{{}}}", pairs.join(","))
+            }
+            other => panic!("unexpected value {other:?}"),
+        }
+    }
+
+    // SELECT toLowCardinality(if(number = 1, NULL, toNullable(toString(number)))) AS c
+    // FROM numbers(3): the dictionary is plain String, and key 0 is NULL.
+    const NULLABLE: &[u8] = &[
+        0x01, 0x63, 0x20, 0x4c, 0x6f, 0x77, 0x43, 0x61, 0x72, 0x64, 0x69, 0x6e, 0x61, 0x6c, 0x69,
+        0x74, 0x79, 0x28, 0x4e, 0x75, 0x6c, 0x6c, 0x61, 0x62, 0x6c, 0x65, 0x28, 0x53, 0x74, 0x72,
+        0x69, 0x6e, 0x67, 0x29, 0x29, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x30, 0x01, 0x32, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x03,
+    ];
+
+    // SELECT CAST(if(number = 1, [], ['a', toString(number)]), 'Array(LowCardinality(String))')
+    // AS c FROM numbers(3): the state prefix comes before the array offsets.
+    const ARRAY: &[u8] = &[
+        0x01, 0x63, 0x1d, 0x41, 0x72, 0x72, 0x61, 0x79, 0x28, 0x4c, 0x6f, 0x77, 0x43, 0x61, 0x72,
+        0x64, 0x69, 0x6e, 0x61, 0x6c, 0x69, 0x74, 0x79, 0x28, 0x53, 0x74, 0x72, 0x69, 0x6e, 0x67,
+        0x29, 0x29, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x61, 0x01, 0x30, 0x01, 0x32, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x03,
+    ];
+
+    // SELECT CAST([], 'Array(LowCardinality(String))') AS c FROM numbers(2): a state prefix, the
+    // offsets, and no dictionary.
+    const EMPTY_ARRAYS: &[u8] = &[
+        0x01, 0x63, 0x1d, 0x41, 0x72, 0x72, 0x61, 0x79, 0x28, 0x4c, 0x6f, 0x77, 0x43, 0x61, 0x72,
+        0x64, 0x69, 0x6e, 0x61, 0x6c, 0x69, 0x74, 0x79, 0x28, 0x53, 0x74, 0x72, 0x69, 0x6e, 0x67,
+        0x29, 0x29, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn test_low_cardinality_nullable_key_zero_is_null() {
+        let column = read_column(NULLABLE, 3);
+        assert_eq!(
+            column.data.sql_type(),
+            SqlType::LowCardinality(SqlType::Nullable(SqlType::String.into()).into())
+        );
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["0", "NULL", "2"]);
+    }
+
+    #[test]
+    fn test_array_of_low_cardinality_reads_the_prefix_before_the_offsets() {
+        let column = read_column(ARRAY, 3);
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[a,0]", "[]", "[a,2]"]);
+    }
+
+    #[test]
+    fn test_empty_arrays_of_low_cardinality() {
+        let column = read_column(EMPTY_ARRAYS, 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[]", "[]"]);
+    }
+
+    // SELECT toLowCardinality(toString(number)) AS c FROM numbers(3), with its last key changed
+    // from 3 to 4, past the four keys of its dictionary.
+    const KEY_OUTSIDE: &[u8] = &[
+        0x01, 0x63, 0x16, 0x4c, 0x6f, 0x77, 0x43, 0x61, 0x72, 0x64, 0x69, 0x6e, 0x61, 0x6c, 0x69,
+        0x74, 0x79, 0x28, 0x53, 0x74, 0x72, 0x69, 0x6e, 0x67, 0x29, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x30, 0x01, 0x31, 0x01, 0x32, 0x03, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x04,
+    ];
+
+    #[test]
+    fn test_a_key_outside_the_dictionary_is_an_error() {
+        let mut cursor = Cursor::new(KEY_OUTSIDE);
+        assert!(Column::<Simple>::read(&mut cursor, 3, Tz::UTC).is_err());
+    }
+
+    // Native wire layout per SerializationMap (Array(Tuple(K, V))): key state prefix, then value
+    // state prefix, before the map offsets and key/value dictionaries.
+    #[test]
+    fn test_map_of_low_cardinality_reads_both_prefixes_before_offsets() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Map(LowCardinality(String), LowCardinality(String))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        enc.write(LOW_CARDINALITY_VERSION);
+        // 3 rows: {k:0}, {}, {k:2}
+        enc.write(1_u64);
+        enc.write(1_u64);
+        enc.write(2_u64);
+        write_lc_string_data(&mut enc, &["", "k"], &[1, 1]);
+        write_lc_string_data(&mut enc, &["", "0", "2"], &[1, 2]);
+
+        let column = read_column(&enc.get_buffer(), 3);
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["{k:0}", "{}", "{k:2}"]);
+
+        // All-empty maps still carry both state prefixes before the zero offsets.
+        let mut empty = Encoder::new();
+        empty.string("c");
+        empty.string("Map(LowCardinality(String), LowCardinality(String))");
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(0_u64);
+        empty.write(0_u64);
+
+        let column = read_column(&empty.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["{}", "{}"]);
+    }
+
+    // Native wire layout per SerializationTuple: all element state prefixes precede all element
+    // data.
+    #[test]
+    fn test_tuple_of_low_cardinality_reads_all_prefixes_before_data() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Tuple(LowCardinality(String), LowCardinality(String))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        enc.write(LOW_CARDINALITY_VERSION);
+        write_lc_string_data(&mut enc, &["", "a", "b"], &[1, 2]);
+        write_lc_string_data(&mut enc, &["", "x", "y"], &[1, 2]);
+
+        let column = read_column(&enc.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["(a,x)", "(b,y)"]);
+    }
+
+    // Native wire layout for Array(LowCardinality(Nullable(String))): state prefix before array
+    // offsets, plain String dictionary with no null map, and key 0 marked NULL.
+    #[test]
+    fn test_array_of_low_cardinality_nullable() {
+        let mut enc = Encoder::new();
+        enc.string("c");
+        enc.string("Array(LowCardinality(Nullable(String)))");
+        enc.write(LOW_CARDINALITY_VERSION);
+        // 3 rows: [NULL, "0"], [], ["", "2"]
+        enc.write(2_u64);
+        enc.write(2_u64);
+        enc.write(4_u64);
+        write_lc_string_data(&mut enc, &["", "", "0", "2"], &[0, 2, 1, 3]);
+
+        let column = read_column(&enc.get_buffer(), 3);
+        assert_eq!(
+            column.data.sql_type(),
+            SqlType::Array(
+                SqlType::LowCardinality(SqlType::Nullable(SqlType::String.into()).into()).into()
+            )
+        );
+        let values: Vec<String> = (0..3).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[NULL,0]", "[]", "[,2]"]);
+        // Verify key 1 ("") decoded as non-null empty string rather than NULL.
+        match column.data.at(2) {
+            ValueRef::Array(_, items) => assert_eq!(
+                items[0],
+                ValueRef::Nullable(either::Either::Right(Box::new(ValueRef::String(b""))))
+            ),
+            other => panic!("expected Array, got {other:?}"),
+        }
+
+        // All-empty arrays: state prefix + zero offsets, no dictionary.
+        let mut empty = Encoder::new();
+        empty.string("c");
+        empty.string("Array(LowCardinality(Nullable(String)))");
+        empty.write(LOW_CARDINALITY_VERSION);
+        empty.write(0_u64);
+        empty.write(0_u64);
+
+        let column = read_column(&empty.get_buffer(), 2);
+        let values: Vec<String> = (0..2).map(|row| text(column.data.at(row))).collect();
+        assert_eq!(values, vec!["[]", "[]"]);
     }
 }
